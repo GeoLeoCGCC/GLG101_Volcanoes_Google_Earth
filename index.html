@@ -1,0 +1,322 @@
+<div id="app-container" class="w-full max-w-xl bg-white p-6 sm:p-10 rounded-xl mx-auto my-10">
+    
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <h2 class="text-3xl font-bold text-center text-gray-800 mb-6">
+        Virtual Field Trip Generator
+    </h2>
+    <p class="text-center text-sm text-gray-600 mb-8">
+        Click the button below to randomly select **5 filtered locations**. Use the buttons that appear to launch each site individually for observation.
+    </p>
+
+    <!-- Initial Action Button (using <a> tag, allowed by Canvas RCE if embedded, but safer as a functional element here) -->
+    <a href="#" id="generateBtn" 
+            class="w-full py-3 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 focus:outline-none focus:ring-4 focus:ring-blue-500 focus:ring-opacity-50 flex items-center justify-center transition duration-150"
+            onclick="processRandomLocation(); return false;">
+        <!-- Icon -->
+        <span id="buttonIcon" class="w-5 h-5 mr-2 text-xl leading-none">🌍</span>
+        <span id="buttonText">Generate 5 Random Sites</span>
+    </a>
+
+    <!-- Output Area for Status and 5 New Buttons -->
+    <div id="outputArea" class="mt-4 text-center">
+         <p id="message" class="text-sm text-gray-500 min-h-[1.25rem]"></p>
+         <div id="locationButtons" class="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+             <!-- Location buttons will be injected here -->
+         </div>
+    </div>
+    
+</div>
+
+<script>
+    // --- Core Application Logic ---
+
+    // 🛑 HARDCODED URL: Update this constant if you change the source Google Sheet.
+    const HARDCODED_SHEET_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vR3hOM_s3yvLlzYxWfqRiJR4a-dLgQv28K98OTvVZRlHZIGWzHv7Hg8JBwrrdbjJgDDkShx15Izgi2J/pub?output=csv';
+
+    // Constants for the final keys we want in our location objects
+    const NAME_COL = 'Name';
+    const LAT_COL = 'Latitude';
+    const LON_COL = 'Longitude';
+    const NUM_LOCATIONS_TO_GENERATE = 5;
+    
+    // --- NEW FILTER CONFIGURATION ---
+    const TYPE_COL = 'Primary Volcano Type';
+    // ✅ CHANGE THIS VALUE to filter on a different type (e.g., 'Shield' or 'Caldera')
+    const VOLCANO_TYPE_FILTER = 'Stratovolcano'; 
+    // ---------------------------------
+
+    // Candidate column names (normalized to lowercase) that we will accept
+    const NAME_CANDIDATES = ['name', 'volcano name', 'volcano', 'location', 'title'];
+    const LAT_CANDIDATES = ['latitude', 'lat', 'lat.', 'latitude_dd'];
+    const LON_CANDIDATES = ['longitude', 'lon', 'long', 'lon.', 'longitude_dd'];
+    const TYPE_CANDIDATES = ['primary volcano type', 'type', 'volcano type', 'type_name'];
+
+    const generateBtn = document.getElementById('generateBtn');
+    const messageDisplay = document.getElementById('message');
+    const buttonText = document.getElementById('buttonText');
+    const buttonIcon = document.getElementById('buttonIcon');
+    const locationButtonsContainer = document.getElementById('locationButtons');
+    
+    // Helper function to set the button state (loading/enabled)
+    function setButtonState(isLoading, statusText = '') {
+        // Toggle the button's visual appearance for disabled state
+        generateBtn.classList.toggle('opacity-50', isLoading);
+        // Use a flag class to prevent multiple clicks while loading
+        generateBtn.classList.toggle('pointer-events-none', isLoading);
+        
+        buttonText.textContent = isLoading ? 'Fetching data...' : 'Generate 5 Random Sites';
+        
+        if (isLoading) {
+            // Replaced complex spin animation with a simple text indicator
+            buttonIcon.textContent = '[Wait]'; 
+            
+            messageDisplay.classList.remove('text-red-600', 'text-gray-500', 'text-green-600');
+            messageDisplay.classList.add('text-blue-600');
+            if (statusText) messageDisplay.textContent = statusText;
+            locationButtonsContainer.innerHTML = ''; // Clear old buttons
+        } else {
+            buttonIcon.textContent = '🌍'; 
+            messageDisplay.classList.remove('text-blue-600');
+        }
+    }
+
+    /**
+     * Creates a Google Earth URL for direct fly-to with a prominent initial camera altitude.
+     */
+    function createGoogleEarthUrl(lat, lon) {
+        // Parameters: @lat,lon,altitude(5000a),tilt(0d),heading(0y)
+        // Altitude is hardcoded to 5000 meters (5000a) for a consistent overhead view.
+        return `https://earth.google.com/web/@${lat},${lon},5000a,0d,0y`; 
+    }
+
+    /**
+     * Robust CSV parsing function that finds the header row within the first 10 lines,
+     * mapping all required columns (Name, Lat, Lon, Type).
+     */
+    function parseCSV(csvText) {
+        const normalize = (str) => str.toLowerCase().trim().replace(/['"]/g, '');
+
+        const cleanCsvText = csvText.replace(/^\uFEFF/, '').trim();
+        const rows = cleanCsvText.split('\n');
+        
+        if (rows.length <= 1) return [];
+
+        if (cleanCsvText.startsWith('<!DOCTYPE html>') || cleanCsvText.toLowerCase().includes('<title>')) {
+             throw new Error("The content fetched was HTML, not CSV. Although automatic correction was applied, please ensure your URL is from a published Google Sheet.");
+        }
+
+        let headerIndex = -1;
+        let csvHeaders = [];
+        let columnMapping = {}; 
+        const REQUIRED_COLUMN_COUNT = 4; // Name, Lat, Lon, Type
+
+        const maxSearchRows = Math.min(rows.length, 10);
+        
+        for (let i = 0; i < maxSearchRows; i++) {
+            const potentialHeaders = rows[i].split(',').map(header => header.trim().replace(/['"]+/g, ''));
+            
+            let requiredColumnsFound = 0;
+            columnMapping = {}; 
+
+            // 1. Name
+            const nameIndex = potentialHeaders.findIndex(h => NAME_CANDIDATES.includes(normalize(h)));
+            if (nameIndex !== -1) { columnMapping[NAME_COL] = nameIndex; requiredColumnsFound++; }
+            
+            // 2. Lat
+            const latIndex = potentialHeaders.findIndex(h => LAT_CANDIDATES.includes(normalize(h)));
+            if (latIndex !== -1) { columnMapping[LAT_COL] = latIndex; requiredColumnsFound++; }
+            
+            // 3. Lon
+            const lonIndex = potentialHeaders.findIndex(h => LON_CANDIDATES.includes(normalize(h)));
+            if (lonIndex !== -1) { columnMapping[LON_COL] = lonIndex; requiredColumnsFound++; }
+
+            // 4. Type (New Requirement)
+            const typeIndex = potentialHeaders.findIndex(h => TYPE_CANDIDATES.includes(normalize(h)));
+            if (typeIndex !== -1) { columnMapping[TYPE_COL] = typeIndex; requiredColumnsFound++; }
+            
+            if (requiredColumnsFound === REQUIRED_COLUMN_COUNT) {
+                headerIndex = i;
+                csvHeaders = potentialHeaders;
+                break;
+            }
+        }
+        
+        if (headerIndex === -1) {
+            const actualHeaders = rows[0].split(',').map(h => h.trim().replace(/['"]+/g, '')).filter(h => h.length > 0).join(', ');
+            
+            throw new Error(`The CSV file does not contain the required columns (Name, Latitude, Longitude, ${TYPE_COL}) in the first 10 rows. The first line found was: [${actualHeaders}]. Please check your Google Sheet structure.`);
+        }
+        
+        const data = [];
+
+        for (let i = headerIndex + 1; i < rows.length; i++) {
+            const row = rows[i];
+            if (!row.trim()) continue;
+
+            const values = row.split(',').map(val => val.trim().replace(/"/g, ''));
+            
+            if (values.length !== csvHeaders.length) {
+                continue;
+            }
+
+            const rowObject = {};
+            
+            rowObject[NAME_COL] = values[columnMapping[NAME_COL]];
+            rowObject[LAT_COL] = values[columnMapping[LAT_COL]];
+            rowObject[LON_COL] = values[columnMapping[LON_COL]];
+            rowObject[TYPE_COL] = values[columnMapping[TYPE_COL]];
+            
+            data.push(rowObject);
+        }
+        return data;
+    }
+
+    /**
+     * Fetches CSV data from the provided URL with retry logic (Exponential Backoff).
+     */
+    async function fetchData(url, retries = 3) {
+        try {
+            const response = await fetch(url);
+            if (!response.ok) {
+                throw new Error(`HTTP error! Status: ${response.status}. Check if the URL is correct and published as public CSV.`);
+            }
+            return await response.text();
+        } catch (error) {
+            if (retries > 0) {
+                const delay = Math.pow(2, 3 - retries) * 1000;
+                await new Promise(resolve => setTimeout(resolve, delay));
+                return fetchData(url, retries - 1);
+            } else {
+                throw new Error(`Failed to fetch data after multiple retries: ${error.message}`);
+            }
+        }
+    }
+
+    /**
+     * Main function to coordinate the process.
+     */
+    async function processRandomLocation() {
+        if (generateBtn.classList.contains('pointer-events-none')) return false;
+        
+        setButtonState(true, 'Initializing process...');
+
+        let url = HARDCODED_SHEET_URL; 
+        
+        setButtonState(true, 'Correcting URL format...');
+        if (url.includes('/pubhtml') || (url.includes('/pub') && !url.includes('output=csv'))) {
+            let correctedUrl = url.replace('/pubhtml', '/pub');
+            
+            if (correctedUrl.includes('output=html')) {
+                correctedUrl = correctedUrl.replace('output=html', 'output=csv');
+            } else if (!correctedUrl.includes('output=')) {
+                correctedUrl += correctedUrl.includes('?') ? '&output=csv' : '?output=csv';
+            }
+
+            url = correctedUrl;
+            setButtonState(true, `URL corrected for CSV export.`);
+        }
+
+        try {
+            // 1. Fetch Data
+            setButtonState(true, 'Fetching data from Google Sheet...');
+            const csvData = await fetchData(url);
+
+            // 2. Parse Data
+            setButtonState(true, `Parsing data...`);
+            let locations = parseCSV(csvData);
+
+            // 3. Filter Data based on VOLCANO_TYPE_FILTER
+            if (VOLCANO_TYPE_FILTER) {
+                setButtonState(true, `Filtering for '${VOLCANO_TYPE_FILTER}' volcanoes...`);
+                
+                // Perform filter, trimming whitespace to ensure match
+                locations = locations.filter(loc => loc[TYPE_COL] && loc[TYPE_COL].trim() === VOLCANO_TYPE_FILTER);
+                
+                if (locations.length === 0) {
+                     throw new Error(`No locations found matching the filter: "${VOLCANO_TYPE_FILTER}". Check your data or the filter variable.`);
+                }
+                 setButtonState(true, `Filtered down to ${locations.length} locations of type '${VOLCANO_TYPE_FILTER}'.`);
+            }
+            
+            if (locations.length < NUM_LOCATIONS_TO_GENERATE) {
+                throw new Error(`Only ${locations.length} filtered locations found. Please ensure your spreadsheet has at least ${NUM_LOCATIONS_TO_GENERATE} entries of type "${VOLCANO_TYPE_FILTER}".`);
+            }
+
+            // 4. Select 5 Unique Random Locations
+            setButtonState(true, `Selecting ${NUM_LOCATIONS_TO_GENERATE} random sites...`);
+            const selectedLocations = [];
+            const indices = new Set();
+            
+            while (indices.size < locations.length && indices.size < NUM_LOCATIONS_TO_GENERATE) {
+                indices.add(Math.floor(Math.random() * locations.length));
+            }
+            
+            for (const index of indices) {
+                const location = locations[index];
+                const lat = location[LAT_COL];
+                const lon = location[LON_COL];
+                const name = location[NAME_COL] || `Unnamed Site`;
+
+                const validLat = parseFloat(lat);
+                const validLon = parseFloat(lon);
+
+                if (isNaN(validLat) || isNaN(validLon)) {
+                    continue; 
+                }
+                selectedLocations.push({ lat: validLat, lon: validLon, name: name });
+                if (selectedLocations.length >= NUM_LOCATIONS_TO_GENERATE) break;
+            }
+            
+            if (selectedLocations.length < NUM_LOCATIONS_TO_GENERATE) {
+                throw new Error(`Could only find ${selectedLocations.length} valid locations. Check for non-numeric latitude/longitude values.`);
+            }
+
+            // 5. Generate and Render 5 Buttons
+            renderLocationButtons(selectedLocations);
+
+            // 6. Final UI Update
+            messageDisplay.classList.remove('text-red-600', 'text-blue-600', 'text-gray-500');
+            messageDisplay.classList.add('text-green-600', 'font-semibold');
+            messageDisplay.textContent = `${NUM_LOCATIONS_TO_GENERATE} sites successfully generated! Click a button to launch. (Filtered for ${VOLCANO_TYPE_FILTER})`;
+
+        } catch (error) {
+            console.error("Operation failed:", error);
+            messageDisplay.textContent = `Operation Error: ${error.message}`;
+            messageDisplay.classList.remove('text-blue-600', 'text-gray-500', 'text-green-600');
+            messageDisplay.classList.add('text-red-600');
+        } finally {
+            setButtonState(false);
+        }
+        return false;
+    }
+
+    /**
+     * Renders the 5 clickable location buttons.
+     */
+    function renderLocationButtons(selectedLocations) {
+        locationButtonsContainer.innerHTML = ''; // Clear previous buttons
+        
+        selectedLocations.forEach((loc, index) => {
+            // Use <a> tag for button-like behavior
+            const locationLink = document.createElement('a');
+            
+            // Set the URL to open Google Earth
+            const url = createGoogleEarthUrl(loc.lat, loc.lon);
+            locationLink.href = url;
+            locationLink.target = '_blank';
+            
+            // Style the <a> tag as a button
+            locationLink.className = 'py-2 px-4 bg-gray-100 text-gray-700 font-medium rounded-lg shadow-sm hover:bg-gray-200 transition duration-150 ease-in-out';
+            locationLink.textContent = `Launch Site ${index + 1}`;
+            
+            locationButtonsContainer.appendChild(locationLink);
+        });
+    }
+    
+    // Initialize state, set initial message
+    setButtonState(false);
+    messageDisplay.textContent = `Click the button to start the field trip with ${NUM_LOCATIONS_TO_GENERATE} random sites.`;
+    messageDisplay.classList.add('text-gray-500');
+</script>
